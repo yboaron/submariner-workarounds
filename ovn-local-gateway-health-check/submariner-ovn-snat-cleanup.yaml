@@ -1,0 +1,134 @@
+---
+# Cleanup Job for Submariner OVN SNAT Workaround
+#
+# Run this AFTER deleting the submariner-ovn-snat-fix DaemonSet
+# to remove the nftables rules from all gateway nodes
+#
+# Usage:
+#   1. kubectl delete -f submariner-ovn-snat-workaround.yaml
+#   2. kubectl apply -f submariner-ovn-snat-cleanup.yaml
+#   3. Wait for job to complete
+#   4. kubectl delete -f submariner-ovn-snat-cleanup.yaml
+#
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: submariner-ovn-snat-cleanup
+  namespace: submariner-operator
+  labels:
+    app: submariner-ovn-snat-cleanup
+spec:
+  # Run on all gateway nodes
+  completions: 1
+  parallelism: 10
+  backoffLimit: 3
+
+  template:
+    metadata:
+      labels:
+        app: submariner-ovn-snat-cleanup
+    spec:
+      # Target gateway nodes only
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+            - matchExpressions:
+              - key: submariner.io/gateway
+                operator: In
+                values:
+                - "true"
+
+      tolerations:
+      - operator: Exists
+
+      hostNetwork: true
+      restartPolicy: OnFailure
+
+      serviceAccount: submariner-routeagent
+      serviceAccountName: submariner-routeagent
+
+      containers:
+      - name: cleanup
+        image: nicolaka/netshoot:latest
+        imagePullPolicy: IfNotPresent
+
+        securityContext:
+          privileged: true
+          capabilities:
+            add:
+            - NET_ADMIN
+            drop:
+            - all
+          allowPrivilegeEscalation: true
+          readOnlyRootFilesystem: false
+          runAsNonRoot: false
+
+        command: ["/bin/bash", "-c"]
+        args:
+        - |
+          set -e
+
+          echo "========================================================"
+          echo "  Submariner OVN SNAT Workaround - Cleanup Job"
+          echo "========================================================"
+          echo "Node: $(hostname)"
+          echo "Timestamp: $(date)"
+          echo ""
+
+          # Check if the nftables chain exists
+          if nft list chain ip submariner-ipv4 SUBMARINER-HEALTHCHECK-SNAT &>/dev/null; then
+            echo "Found SUBMARINER-HEALTHCHECK-SNAT chain, removing..."
+            echo ""
+
+            # Show what we're removing
+            echo "Current chain state:"
+            nft list chain ip submariner-ipv4 SUBMARINER-HEALTHCHECK-SNAT
+            echo ""
+
+            # Remove the chain
+            nft delete chain ip submariner-ipv4 SUBMARINER-HEALTHCHECK-SNAT
+
+            echo "✓ Chain removed successfully"
+            echo ""
+          else
+            echo "SUBMARINER-HEALTHCHECK-SNAT chain not found (already cleaned up or never existed)"
+            echo ""
+          fi
+
+          # Verify removal
+          echo "Verification:"
+          if nft list chain ip submariner-ipv4 SUBMARINER-HEALTHCHECK-SNAT &>/dev/null; then
+            echo "✗ WARNING: Chain still exists!"
+            exit 1
+          else
+            echo "✓ Chain successfully removed"
+          fi
+
+          echo ""
+          echo "Flushing conntrack entries for Submariner remote CIDRs..."
+          # Flush conntrack entries to remote clusters to force new health checks
+          # This ensures the workaround removal takes effect immediately
+          if command -v conntrack &>/dev/null; then
+            # Get remote CIDRs from Submariner nftables set
+            for CIDR in $(nft list set ip submariner-ipv4 SUBMARINER-REMOTECIDRS 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9]+'); do
+              echo "  Flushing conntrack for $CIDR..."
+              conntrack -D -d $CIDR 2>/dev/null || echo "  (no entries found)"
+            done
+            echo "✓ Conntrack flushed"
+          else
+            echo "⚠ conntrack command not available, skipping (entries will expire naturally)"
+          fi
+
+          echo ""
+          echo "========================================================"
+          echo "  Cleanup completed on $(hostname)"
+          echo "========================================================"
+
+        resources:
+          requests:
+            cpu: 10m
+            memory: 32Mi
+          limits:
+            cpu: 100m
+            memory: 64Mi

@@ -1,0 +1,177 @@
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: submariner-ovn-snat-fix
+  namespace: submariner-operator
+  labels:
+    app: submariner-ovn-snat-fix
+spec:
+  selector:
+    matchLabels:
+      app: submariner-ovn-snat-fix
+  template:
+    metadata:
+      labels:
+        app: submariner-ovn-snat-fix
+    spec:
+      # Run only on gateway nodes
+      nodeSelector:
+        submariner.io/gateway: "true"
+
+      # Allow on all taints (gateway nodes might be tainted)
+      tolerations:
+      - operator: Exists
+
+      hostNetwork: true
+
+      serviceAccount: submariner-routeagent
+      serviceAccountName: submariner-routeagent
+
+      containers:
+      - name: ovn-snat-fix
+        image: nicolaka/netshoot:latest
+        imagePullPolicy: IfNotPresent
+
+        securityContext:
+          privileged: true
+          capabilities:
+            add:
+            - NET_ADMIN
+            drop:
+            - all
+          allowPrivilegeEscalation: true
+          readOnlyRootFilesystem: false
+          runAsNonRoot: false
+
+        command: ["/bin/bash", "-c"]
+        args:
+        - |
+          set -e
+
+          echo "=== Submariner OVN Local Gateway SNAT Workaround ==="
+          echo "Node: $(hostname)"
+          echo "Timestamp: $(date)"
+          echo ""
+
+          # Wait for OVN chains to exist (max 2 minutes)
+          echo "Waiting for OVN chains to be ready..."
+          for i in {1..60}; do
+            if nft list chain inet ovn-kubernetes ovn-kube-pod-subnet-masq &>/dev/null; then
+              echo "OVN chains ready!"
+              break
+            fi
+            echo "Waiting for OVN... ($i/60)"
+            sleep 2
+          done
+
+          # Extract pod subnet from OVN masquerade rule
+          echo ""
+          echo "Extracting pod subnet from OVN rule..."
+          POD_SUBNET=$(nft list chain inet ovn-kubernetes ovn-kube-pod-subnet-masq 2>/dev/null | \
+              grep "ip saddr" | \
+              sed -n 's/.*ip saddr \([0-9.]*\/[0-9]*\).*/\1/p' | \
+              head -1)
+
+          if [ -z "$POD_SUBNET" ]; then
+            echo "ERROR: Could not extract pod subnet from OVN chain"
+            echo "Chain content:"
+            nft list chain inet ovn-kubernetes ovn-kube-pod-subnet-masq 2>&1 || echo "Chain not found"
+            echo ""
+            echo "WARNING: Cannot apply fix without pod subnet, will keep retrying..."
+            sleep 60
+            exit 1
+          fi
+
+          echo "Pod subnet: $POD_SUBNET"
+
+          # Calculate SNAT range
+          SUBNET_BASE=$(echo $POD_SUBNET | cut -d/ -f1 | cut -d. -f1-3)
+          SNAT_RANGE="${SUBNET_BASE}.0-${SUBNET_BASE}.255"
+          echo "SNAT range: $SNAT_RANGE"
+          echo ""
+
+          # Show the problematic OVN rule
+          echo "OVN rule that breaks Submariner health checks:"
+          nft list chain inet ovn-kubernetes ovn-kube-pod-subnet-masq | grep "ip saddr"
+          echo ""
+
+          # Check if Submariner table exists
+          if ! nft list table ip submariner-ipv4 &>/dev/null; then
+            echo "WARNING: Submariner nftables table not found yet"
+            echo "Waiting for Submariner routeagent to create it..."
+            for i in {1..60}; do
+              if nft list table ip submariner-ipv4 &>/dev/null; then
+                echo "Submariner table ready!"
+                break
+              fi
+              sleep 2
+            done
+          fi
+
+          # Remove existing chain if present (for updates)
+          if nft list chain ip submariner-ipv4 SUBMARINER-HEALTHCHECK-SNAT &>/dev/null; then
+            echo "Removing existing SUBMARINER-HEALTHCHECK-SNAT chain..."
+            nft delete chain ip submariner-ipv4 SUBMARINER-HEALTHCHECK-SNAT
+          fi
+
+          # Create the fix chain
+          echo "Creating SUBMARINER-HEALTHCHECK-SNAT chain (priority 50)..."
+          nft add chain ip submariner-ipv4 SUBMARINER-HEALTHCHECK-SNAT \
+            '{ type nat hook postrouting priority 50; policy accept; }'
+
+          # Add SNAT-to-self rule
+          echo "Adding SNAT-to-self rule..."
+          nft add rule ip submariner-ipv4 SUBMARINER-HEALTHCHECK-SNAT \
+            ip saddr $POD_SUBNET \
+            ip daddr @SUBMARINER-REMOTECIDRS \
+            counter \
+            snat to $SNAT_RANGE persistent
+
+          echo ""
+          echo "=== Workaround Applied Successfully ==="
+          echo ""
+          nft list chain ip submariner-ipv4 SUBMARINER-HEALTHCHECK-SNAT
+          echo ""
+
+          echo "=== Priority Order in POSTROUTING ==="
+          echo "  -110: SUBMARINER-POSTROUTING"
+          echo "    50: SUBMARINER-HEALTHCHECK-SNAT (this fix)"
+          echo "   100: mgmtport-snat"
+          echo "   101: ovn-kube-local-gw-masq → ovn-kube-pod-subnet-masq (blocked!)"
+          echo ""
+
+          echo "Monitoring rule usage..."
+          echo "Container will keep running to maintain the fix"
+          echo ""
+          echo "NOTE: To remove this workaround:"
+          echo "  1. Delete this DaemonSet: kubectl delete ds submariner-ovn-snat-fix -n submariner-operator"
+          echo "  2. Run cleanup Job: kubectl apply -f submariner-ovn-snat-cleanup.yaml"
+          echo ""
+          echo "The nftables rules will persist even if this pod restarts (by design)"
+          echo ""
+
+          # Keep container running and show periodic stats
+          while true; do
+            sleep 300  # Every 5 minutes
+            echo "[$(date)] Status check:"
+            nft list chain ip submariner-ipv4 SUBMARINER-HEALTHCHECK-SNAT 2>/dev/null | grep "counter packets" || echo "Chain removed!"
+          done
+
+        resources:
+          requests:
+            cpu: 10m
+            memory: 32Mi
+          limits:
+            cpu: 100m
+            memory: 64Mi
+
+      restartPolicy: Always
+
+      # Allow 10 seconds for cleanup hook to run
+      terminationGracePeriodSeconds: 10
+
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
