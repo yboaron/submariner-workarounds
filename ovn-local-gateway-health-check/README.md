@@ -1,6 +1,7 @@
 # OVN-Kubernetes Local Gateway Mode Health Check Fix
 
 Workaround for Submariner health check failures when using OVN-Kubernetes in local gateway mode.
+This workaround is relevant only for ** NON-GlobalNet ** Submariner deployments.
 
 ## Problem
 
